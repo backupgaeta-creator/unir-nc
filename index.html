@@ -1,0 +1,248 @@
+
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Juntar NC (Furo + Corte)</title>
+  <style>
+    body { font-family: system-ui, Arial, sans-serif; margin: 20px; max-width: 980px; }
+    .row { display: flex; gap: 16px; flex-wrap: wrap; }
+    .card { border: 1px solid #ddd; border-radius: 10px; padding: 14px; flex: 1; min-width: 280px; }
+    label { display:block; font-weight: 600; margin: 10px 0 6px; }
+    input[type="file"] { width: 100%; }
+    textarea { width: 100%; height: 220px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+    button { padding: 10px 14px; border: 0; border-radius: 10px; background:#111; color:#fff; cursor:pointer; }
+    button:disabled { opacity:.5; cursor:not-allowed; }
+    .opts { display:flex; gap:14px; flex-wrap: wrap; align-items: center; }
+    .opts label { font-weight: 500; margin: 0; }
+    .small { color:#444; font-size: 13px; }
+    code { background:#f6f6f6; padding: 2px 6px; border-radius: 6px; }
+  </style>
+</head>
+<body>
+  <h1>Juntar arquivos NC (primeiro fura, depois corta)</h1>
+  <p class="small">
+    Funciona <b>offline</b>. Selecione os dois arquivos <code>.nc</code>.
+    O resultado será um único arquivo com furação primeiro e corte depois.
+  </p>
+
+  <div class="row">
+    <div class="card">
+      <h3>1) Arquivo de furação</h3>
+      <input id="fileDrill" type="file" accept=".nc,.tap,.txt" />
+      <div class="small">Este conteúdo virá primeiro no arquivo final (com limpeza opcional).</div>
+    </div>
+
+    <div class="card">
+      <h3>2) Arquivo de corte</h3>
+      <input id="fileCut" type="file" accept=".nc,.tap,.txt" />
+      <div class="small">Este conteúdo virá depois no arquivo final (com limpeza opcional).</div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:16px;">
+    <h3>Opções</h3>
+    <div class="opts">
+      <label><input id="optStripHeaders" type="checkbox" checked />
+        Remover START repetido (ex.: <code>M98 P407</code>, <code>G54</code>, etc.) do 2º arquivo
+      </label>
+
+      <label><input id="optStripEnds" type="checkbox" checked />
+        Remover END/M30 do 1º arquivo (para não finalizar antes do corte)
+      </label>
+
+      <label><input id="optStripM30FromSecond" type="checkbox" />
+        Remover <code>M30</code> do 2º arquivo (eu adiciono um M30 final)
+      </label>
+
+      <label><input id="optAddSeparators" type="checkbox" checked />
+        Adicionar comentários separando as seções
+      </label>
+    </div>
+
+    <label style="margin-top:12px;">Nome do arquivo final</label>
+    <input id="outName" type="text" value="FURA+CORTE.nc" style="width:100%; padding:10px; border:1px solid #ddd; border-radius:10px;" />
+
+    <div style="display:flex; gap:12px; align-items:center; margin-top:14px; flex-wrap: wrap;">
+      <button id="btnMerge" disabled>Juntar e baixar</button>
+      <span id="status" class="small"></span>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:16px;">
+    <h3>Prévia do arquivo final</h3>
+    <textarea id="preview" spellcheck="false" placeholder="A prévia aparece aqui..."></textarea>
+  </div>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+
+  const fileDrill = $("fileDrill");
+  const fileCut = $("fileCut");
+  const btnMerge = $("btnMerge");
+  const preview = $("preview");
+  const statusEl = $("status");
+
+  const optStripHeaders = $("optStripHeaders");
+  const optStripEnds = $("optStripEnds");
+  const optStripM30FromSecond = $("optStripM30FromSecond");
+  const optAddSeparators = $("optAddSeparators");
+  const outName = $("outName");
+
+  function normalizeNewlines(text) {
+    // Mantém \n internamente. No download, isso é ok; Mach3 costuma aceitar.
+    return text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  }
+
+  function splitLines(text) {
+    return normalizeNewlines(text).split("\n");
+  }
+
+  function trimEmptyEdges(lines) {
+    while (lines.length && lines[0].trim() === "") lines.shift();
+    while (lines.length && lines[lines.length - 1].trim() === "") lines.pop();
+    return lines;
+  }
+
+  // Heurística simples: remover "START" típico do 2º arquivo:
+  // - do começo até a primeira movimentação "real" (G00/G01/G02/G03/M03)
+  // - ou até achar uma linha que contenha X/Y/Z
+  function stripHeader(lines) {
+    const out = [...lines];
+    let cutAt = 0;
+
+    for (let i = 0; i < out.length; i++) {
+      const s = out[i].trim().toUpperCase();
+
+      // pula comentários
+      if (s.startsWith("(") || s.startsWith(";") || s === "") { cutAt = i + 1; continue; }
+
+      // se já for movimento/ação, para
+      const isMotion =
+        s.includes("G00") || s.includes("G0") ||
+        s.includes("G01") || s.includes("G1") ||
+        s.includes("G02") || s.includes("G2") ||
+        s.includes("G03") || s.includes("G3") ||
+        s.includes("M03") || s.includes("M3") ||
+        /[XYZ]\s*[-+0-9.]/.test(s);
+
+      if (isMotion) break;
+
+      // se for comandos típicos de start, continua removendo
+      cutAt = i + 1;
+    }
+
+    return out.slice(cutAt);
+  }
+
+  // Remove finalização do 1º arquivo para ele não "encerrar" antes do corte.
+  function stripEnd(lines) {
+    const out = [];
+    for (const line of lines) {
+      const s = line.trim().toUpperCase();
+      // remove M30 e M02
+      if (s === "M30" || s === "M02") continue;
+      // remove M98 P408 (se você usa como "fim")
+      if (s.replace(/\s+/g, " ") === "M98 P408") continue;
+      out.push(line);
+    }
+    return out;
+  }
+
+  function stripM30(lines) {
+    return lines.filter(l => {
+      const s = l.trim().toUpperCase();
+      return !(s === "M30" || s === "M02");
+    });
+  }
+
+  function ensureFinalM30(lines) {
+    const cleaned = trimEmptyEdges([...lines]);
+    const last = (cleaned[cleaned.length - 1] || "").trim().toUpperCase();
+    if (last !== "M30" && last !== "M02") cleaned.push("M30");
+    return cleaned;
+  }
+
+  async function readFileText(file) {
+    return await file.text();
+  }
+
+  function updateButtonState() {
+    btnMerge.disabled = !(fileDrill.files.length && fileCut.files.length);
+  }
+
+  async function buildMergedText() {
+    const drillText = await readFileText(fileDrill.files[0]);
+    const cutText = await readFileText(fileCut.files[0]);
+
+    let drillLines = trimEmptyEdges(splitLines(drillText));
+    let cutLines   = trimEmptyEdges(splitLines(cutText));
+
+    // Regras
+    if (optStripEnds.checked) {
+      drillLines = stripEnd(drillLines);
+    }
+    if (optStripHeaders.checked) {
+      cutLines = stripHeader(cutLines);
+    }
+    if (optStripM30FromSecond.checked) {
+      cutLines = stripM30(cutLines);
+    }
+
+    const merged = [];
+
+    if (optAddSeparators.checked) merged.push("(===== INICIO: FURACAO =====)");
+    merged.push(...drillLines);
+    if (optAddSeparators.checked) merged.push("(===== FIM: FURACAO =====)");
+    merged.push("");
+
+    if (optAddSeparators.checked) merged.push("(===== INICIO: CORTE =====)");
+    merged.push(...cutLines);
+    if (optAddSeparators.checked) merged.push("(===== FIM: CORTE =====)");
+
+    const finalLines = ensureFinalM30(merged);
+    return finalLines.join("\n") + "\n";
+  }
+
+  function downloadText(filename, text) {
+    const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  async function refreshPreview() {
+    if (!(fileDrill.files.length && fileCut.files.length)) {
+      preview.value = "";
+      statusEl.textContent = "";
+      return;
+    }
+    statusEl.textContent = "Gerando prévia...";
+    try {
+      const merged = await buildMergedText();
+      preview.value = merged;
+      statusEl.textContent = "Prévia pronta.";
+    } catch (e) {
+      statusEl.textContent = "Erro ao ler/gerar: " + e.message;
+    }
+  }
+
+  fileDrill.addEventListener("change", () => { updateButtonState(); refreshPreview(); });
+  fileCut.addEventListener("change", () => { updateButtonState(); refreshPreview(); });
+
+  optStripHeaders.addEventListener("change", refreshPreview);
+  optStripEnds.addEventListener("change", refreshPreview);
+  optStripM30FromSecond.addEventListener("change", refreshPreview);
+  optAddSeparators.addEventListener("change", refreshPreview);
+  outName.addEventListener("input", () => { /* nada */ });
+
+  btnMerge.addEventListener("click", async () => {
+    statusEl.textContent = "Gerando arquivo...";
+    const merged = await buildMergedText();
+    const name = (outName.value
